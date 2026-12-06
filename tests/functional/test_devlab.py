@@ -44,12 +44,15 @@ class PlanTest(unittest.TestCase):
 
     def test_disabled_models_are_named_and_not_planned(self):
         data = {**self.registry, 'disabled': {'deepseek4': 'reason'}}
-        plan = devlab_plan.select(['src/models/deepseek_v4_flash/model.cpp', 'src/core/sampling.cpp'], data)
-        self.assertEqual({item['id'] for item in plan['models']}, {'flash-next-q4', 'qwen27-q4'})
+        plan = devlab_plan.select(['src/models/deepseek_v4_flash/model.cpp', 'src/runtime/sampling/sampling.cpp'], data)
+        self.assertEqual({item['id'] for item in plan['models']},
+                         {'flash-next-q4', 'qwen27-q4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'})
         self.assertNotIn('deepseek4', {group['profile'].split('/')[0] for group in plan['groups']})
         self.assertEqual([row['id'] for row in plan['disabled']], ['deepseek4'])
         self.assertTrue(plan['disabled'][0]['reason'])
-        self.assertEqual(devlab_models.asset_keys(plan, data), ['dflash2', 'flash-next', 'qwen27'])
+        self.assertEqual(devlab_models.asset_keys(plan, data),
+                         ['dflash2', 'flash-next', 'flash-next-dflash2', 'inkling2', 'inkling2-dflash2', 'qwen27',
+                          'qwen4-35b-a3b'])
         broken = {**self.registry, 'disabled': {'deepseek-typo': 'reason'}}
         with patch('devlab_models.json.loads', return_value=broken):
             with self.assertRaises(ValueError):
@@ -91,9 +94,9 @@ class PlanTest(unittest.TestCase):
     def test_model_settings_override_its_configurations(self):
         # DeepSeek checkpoints are too small for the shared 2 GiB bridge budget.
         groups = {(group['profile'], group['configuration']): group['settings']
-                  for group in self.plan('src/core/sampling.cpp')['groups']}
+                  for group in self.plan('src/runtime/sampling/sampling.cpp')['groups']}
         self.assertEqual(groups[('deepseek4/dspark', 'cache-pressure')]['cache_ram_bytes'], 1 << 30)
-        self.assertEqual(groups[('flash-next-q4/mtp', 'cache-pressure')]['cache_ram_bytes'], 2 << 30)
+        self.assertEqual(groups[('flash-next-q4/dflash2', 'cache-pressure')]['cache_ram_bytes'], 2 << 30)
         self.assertNotIn('cache_ram_bytes', groups[('deepseek4/dspark', 'standard')])
         unknown = {**self.data, 'models': {**self.data['models'], 'deepseek4': {
             **self.data['models']['deepseek4'], 'settings': {'no-such-configuration': {}}}}}
@@ -103,25 +106,61 @@ class PlanTest(unittest.TestCase):
     def models(self, *paths, **kwargs):
         return {item['id'] for item in self.plan(*paths, **kwargs)['models']}
 
+    def test_loom_runs_its_smoke_check(self):
+        plan = self.plan('src/models/loom/loom_runner.cpp')
+        self.assertEqual({item['id'] for item in plan['models']}, {'loom-qwen3.5-2b'})
+        self.assertEqual([(group['profile'], group['suites']) for group in plan['groups']],
+                         [('loom-qwen3.5-2b/native', ['loom-smoke'])])
+        self.assertEqual(devlab_models.asset_keys(plan, self.registry),
+                         ['loom-qwen35-2b', 'loom-qwen35-2b-gguf'])
+
     def test_shared_llm_covers_every_llm(self):
-        for path in ('src/core/sampling.cpp', 'src/cache/cache.cpp',
-                     'src/families/qwen/text/tokenizer.cpp', 'src/families/qwen/vision/encoder.hip',
-                     'src/cli/serve/text_model_runner.cpp'):
+        for path in ('src/runtime/sampling/sampling.cpp', 'src/runtime/cache/cache.cpp',
+                     'src/serving/text/text_model_runner.cpp'):
             with self.subTest(path=path):
-                self.assertEqual(self.models(path), {'flash-next-q4', 'qwen27-q4', 'deepseek4'})
+                self.assertEqual(self.models(path), {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'})
+
+    def test_shared_qwen_covers_its_consumers(self):
+        # DeepSeek has its own tokenizer and template, and no shared-Qwen profile.
+        # Qwen-Image takes the tokenizer and Qwen3-TTS the control tokens.
+        text = {'flash-next-q4', 'qwen4-35b-a3b-q4', 'qwen27-q4'}
+        tts = {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}
+        for path, expected in [('src/families/qwen/text/chat_template.hpp', text),
+                               ('src/families/qwen/vision/encoder.hip', text),
+                               ('src/families/qwen/text/tokenizer.cpp', text | {'qwen-image-turbo'} | tts),
+                               ('src/families/qwen/control_tokens/control_tokens.hpp',
+                                text | {'qwen-image-turbo'} | tts)]:
+            with self.subTest(path=path):
+                self.assertEqual(self.models(path), expected)
+
+    def test_every_selected_llm_has_correctness_suites(self):
+        # A selected text model without a planned suite reports missing correctness.
+        # Sample both registries' patterns, so a narrow suite rule under a broad
+        # selection rule is planned too.
+        manifest = json.loads((devlab_models.HERE / 'impact.json').read_text())
+        patterns = {pattern for rules in (self.data['rules'], manifest['rules'])
+                    for rule in rules for pattern in rule['paths']}
+        for pattern in sorted(patterns):
+            path = pattern.replace('**', 'x').replace('*', 'x')
+            plan = self.plan(path)
+            planned = {group['profile'].split('/')[0] for group in plan['groups']}
+            for model in plan['models']:
+                if model['category'] == 'llm':
+                    with self.subTest(path=path, model=model['id']):
+                        self.assertIn(model['id'], planned)
 
     def test_private_model_and_mixed_paths_preserve_both(self):
         private = 'src/models/deepseek_v4_flash/model.cpp'
         self.assertEqual(self.models(private), {'deepseek4'})
-        self.assertEqual(self.models(private, 'src/core/sampling.cpp'), {'flash-next-q4', 'qwen27-q4', 'deepseek4'})
+        self.assertEqual(self.models(private, 'src/runtime/sampling/sampling.cpp'), {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'})
         self.assertEqual(self.models('src/models/qwen/hip/attention.hip'), {'qwen27-q4'})
         self.assertEqual(self.models('src/models/qwen38_flash_next/engine.cpp'), {'flash-next-q4'})
 
     def test_global_changes_cover_every_model_but_one_image_representative(self):
-        self.assertEqual(self.models('src/cli/serve/serve.cpp'),
-                         {'flash-next-q4', 'qwen27-q4', 'deepseek4'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'} | NPU_MODELS |
+        self.assertEqual(self.models('src/cli/serve/serve_request.cpp'),
+                         {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'} | NPU_MODELS |
                          {'embedding-gemma2', 'qwen3-asr', 'qwen-image-turbo'})
-        self.assertIn('qwen-image', self.models('src/cli/serve/serve.cpp', tier='full'))
+        self.assertIn('qwen-image', self.models('src/cli/serve/serve_request.cpp', tier='full'))
         self.assertEqual(self.models('new-unclassified-file'), self.models('CMakeLists.txt'))
 
     def test_hosted_check_list_selects_no_model(self):
@@ -131,29 +170,34 @@ class PlanTest(unittest.TestCase):
                          {'embedding-gemma2', 'embedding-gemma2-npu'})
         self.assertEqual(self.models('cmake/toolchains/windows-therock.cmake'), self.models('CMakeLists.txt'))
         # Its CPU test sources need no model either; the code they test still selects.
-        self.assertEqual(self.models('tests/cli/openai_chat_test.cpp', 'tests/cli/http_server_test.cpp'), set())
-        self.assertEqual(self.models('tests/cli/openai_chat_test.cpp', 'src/cli/serve/openai_chat.cpp'),
-                         {'flash-next-q4', 'qwen27-q4', 'deepseek4'})
-        self.assertEqual(self.models('tests/cli/audio_websocket_test.cpp'),
+        self.assertEqual(self.models('tests/serving/api/openai_chat_test.cpp', 'tests/serving/api/http_server_test.cpp'), set())
+        self.assertEqual(self.models('tests/serving/api/openai_chat_test.cpp', 'src/serving/api/openai_chat.cpp'),
+                         {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'})
+        self.assertEqual(self.models('tests/serving/audio/audio_websocket_test.cpp'),
                          {'qwen3-asr', 'qwen3-asr-npu'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'})
         self.assertEqual(self.models('tests/cli/unlisted_test.cpp'), self.models('CMakeLists.txt'))
 
     def test_category_and_fixture_ownership(self):
         for path, expected in [
             ('src/models/embedding_gemma2/hip/ops.hip', {'embedding-gemma2', 'embedding-gemma2-npu'}),
-            ('src/cli/serve/audio_asr_api.cpp', {'qwen3-asr', 'qwen3-asr-npu'}),
+            ('src/serving/api/audio_asr_api.cpp', {'qwen3-asr', 'qwen3-asr-npu'}),
+            # The WebSocket protocols' Rust homes and the shared turn detector (#1507).
+            ('src/protocol/realtime_voice/src/session.rs', {'qwen3-asr', 'qwen3-asr-npu'}),
+            ('src/serving/audio/voice_activity.hpp', {'qwen3-asr', 'qwen3-asr-npu'}),
+            ('src/protocol/speech_stream/src/lib.rs',
+             {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}),
             ('src/models/qwen3_tts/hip/synthesis_runtime.cpp', {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}),
             ('tests/functional/fixtures/audio/clear-english-voice.wav',
              {'qwen3-asr', 'qwen3-asr-npu'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'}),
-            ('src/core/npu/bfp_gemm.cpp', NPU_MODELS),
+            ('src/platform/npu/bfp_gemm.cpp', NPU_MODELS),
             ('src/models/qwen_image_21/hip/denoise.hip', {'qwen-image-turbo'}),
-            ('src/cli/serve/image_api.cpp', {'qwen-image-turbo'})]:
+            ('src/serving/api/image_api.cpp', {'qwen-image-turbo'})]:
             self.assertEqual(self.models(path), expected)
         self.assertEqual(self.models('docs/server.md'), set())
         self.assertEqual(self.models('src/models/minimax_h3/runtime.cpp'), set())
 
     def test_npu_variants_run_beside_their_models(self):
-        plan = self.plan('src/core/npu/host_ops.cpp')
+        plan = self.plan('src/platform/npu/host_ops.cpp')
         self.assertEqual({group['profile'] for group in plan['groups']},
                          {'embedding-gemma2-npu/npu', 'qwen3-asr-npu/npu', 'qwen3-tts-custom-npu/npu'})
         embedding = [g for g in plan['groups'] if g['profile'].startswith('embedding')][0]
@@ -173,7 +217,7 @@ class PlanTest(unittest.TestCase):
 
     def test_prs_run_the_release_suite_set(self):
         for tier in ('pr', 'full'):
-            plan = self.plan('src/models/embedding_gemma2/video_processor.cpp', 'src/core/sampling.cpp', tier=tier)
+            plan = self.plan('src/models/embedding_gemma2/video_processor.cpp', 'src/runtime/sampling/sampling.cpp', tier=tier)
             embedding = next(group for group in plan['groups'] if group['profile'].startswith('embedding'))
             self.assertEqual(embedding['suites'],
                              ['embedding-text', 'embedding-images', 'embedding-audio', 'embedding-video'])
@@ -198,16 +242,16 @@ class PlanTest(unittest.TestCase):
     def test_timing_gates_follow_production_changes(self):
         metadata = self.plan('tests/functional/devlab_run.py')
         self.assertTrue(all(not model['timing_checks'] for model in metadata['models']))
-        production = self.plan('src/core/sampling.cpp')
+        production = self.plan('src/runtime/sampling/sampling.cpp')
         self.assertIn('*.predicted_ms', production['models'][0]['timing_checks'])
         self.assertNotIn('startup.*', production['models'][0]['timing_checks'])
 
     def test_dependency_downloads_are_plan_scoped(self):
-        self.assertEqual(devlab_models.asset_keys(self.plan('src/cli/serve/audio_tts_api.cpp'), self.data),
+        self.assertEqual(devlab_models.asset_keys(self.plan('src/serving/api/audio_tts_api.cpp'), self.data),
                          ['asr', 'tts-base', 'tts-custom', 'tts-design'])
         self.assertEqual(devlab_models.asset_keys(self.plan('src/models/deepseek_v4_flash/model.cpp'), self.data),
                          ['deepseek4', 'dspark'])
-        self.assertEqual(devlab_models.asset_keys(self.plan('src/cli/serve/image_service.cpp'), self.data),
+        self.assertEqual(devlab_models.asset_keys(self.plan('src/serving/vision/image_service.cpp'), self.data),
                          ['image-turbo'])
         self.assertEqual(devlab_models.asset_keys(self.plan('docs/server.md'), self.data), [])
         for asset in self.data['assets'].values():
@@ -243,7 +287,7 @@ class PlanTest(unittest.TestCase):
 class ExecutionTest(unittest.TestCase):
     def test_ephemeral_download_fetches_only_selected_assets_and_checks_required_files(self):
         data = devlab_models.registry()
-        plan = devlab_plan.select(['src/cli/serve/audio_asr_api.cpp'], data)
+        plan = devlab_plan.select(['src/serving/api/audio_asr_api.cpp'], data)
         fetched = []
         def snapshot(**kwargs):
             fetched.append(kwargs)
@@ -263,7 +307,7 @@ class ExecutionTest(unittest.TestCase):
                     devlab_models.download(plan, Path(directory), data)
 
     def test_model_failure_does_not_hide_other_models_or_speed(self):
-        plan = devlab_plan.select(['src/cli/serve/audio_asr_api.cpp', 'src/models/embedding_gemma2/model.cpp'],
+        plan = devlab_plan.select(['src/serving/api/audio_asr_api.cpp', 'src/models/embedding_gemma2/model.cpp'],
                                   without_npu(devlab_models.registry()))
         plan.update(base='a'*40, head='b'*40)
         calls = []
@@ -333,6 +377,7 @@ class ExecutionTest(unittest.TestCase):
         for args in phases:
             self.assertEqual(args[args.index('--head-binary')+1], '/head')
             self.assertEqual(args[args.index('--base-binary')+1], '/base')
+            self.assertIn('--timing-checks', args)
 
 
 class ShardTest(unittest.TestCase):
@@ -350,6 +395,39 @@ class ShardTest(unittest.TestCase):
     @staticmethod
     def parts(shards, model):
         return [part for row in shards for part in row['parts'] if part['model'] == model]
+
+    def test_model_new_on_the_change_has_no_timing_arm(self):
+        # The base revision cannot serve a model the change adds: nothing to time.
+        data = without_npu(devlab_models.registry())
+        plan = devlab_plan.select(['src/models/inkling2/runner.cpp'], data, 'full',
+                                  base_models={key: model for key, model in data['models'].items()
+                                               if key != 'inkling-2-mini'})
+        plan.update(base='a' * 40, head='b' * 40)
+        selection = next(row for row in plan['models'] if row['id'] == 'inkling-2-mini')
+        self.assertTrue(selection['new'])
+        self.assertEqual(selection['timing_checks'], [])
+        parts = self.parts(devlab_plan.shard(plan, self.TABLE), 'inkling-2-mini')
+        self.assertTrue(parts)
+        self.assertFalse(any(part['timing'] for part in parts))
+        self.assertTrue(any(part['groups'] for part in parts))
+
+    def test_model_whose_mode_the_change_switches_has_no_timing_arm(self):
+        # The base revision's runner may not serve the new mode: nothing to time.
+        data = without_npu(devlab_models.registry())
+        base = {**data['models'], 'inkling-2-mini': {**data['models']['inkling-2-mini'], 'mode': 'dspark'}}
+        plan = devlab_plan.select(['src/models/inkling2/runner.cpp'], data, 'full', base_models=base)
+        selection = next(row for row in plan['models'] if row['id'] == 'inkling-2-mini')
+        self.assertIn('dspark', selection['new'])
+        self.assertEqual(selection['timing_checks'], [])
+        unchanged = devlab_plan.select(['src/models/inkling2/runner.cpp'], data, 'full',
+                                       base_models=data['models'])
+        selection = next(row for row in unchanged['models'] if row['id'] == 'inkling-2-mini')
+        self.assertNotIn('new', selection)
+
+    def test_loom_has_no_timing_arm(self):
+        shards = devlab_plan.shard(self.plan('src/models/loom/loom_runner.cpp'), self.TABLE)
+        parts = self.parts(shards, 'loom-qwen3.5-2b')
+        self.assertEqual([part['timing'] for part in parts], [False])
 
     def test_every_suite_runs_once_within_budget(self):
         plan = self.plan('src/models/qwen38_flash_next/engine.cpp', 'src/models/qwen3_asr/model.cpp',
@@ -384,7 +462,7 @@ class ShardTest(unittest.TestCase):
         self.assertEqual(len({row['id'] for row in shards}), len(shards))
 
     def test_cache_fill_pool_shares_one_server_and_deepseek_stays_on_one_device(self):
-        plan = devlab_plan.select(['src/core/sampling.cpp', 'src/models/deepseek_v4_flash/engine.cpp'],
+        plan = devlab_plan.select(['src/runtime/sampling/sampling.cpp', 'src/models/deepseek_v4_flash/engine.cpp'],
                                   without_npu(devlab_models.registry()), 'pr')
         shards = devlab_plan.shard(plan)
         servers = [server['suites'] for row in shards for part in row['parts']
@@ -512,6 +590,25 @@ class ShardTest(unittest.TestCase):
         self.assertEqual(merged['status'], 'passed')
         self.assertEqual(set(merged['shards'].values()), {'passed'})
 
+    def test_an_untimed_model_passes_without_speed_evidence(self):
+        import devlab_merge
+        plan = self.plan('src/models/loom/loom_runner.cpp')
+        plan['shards'] = devlab_plan.shard(plan, self.TABLE)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for row in plan['shards']:
+                self.write_shard(root / 'in', row)
+            merged = devlab_merge.merge(plan, root / 'in', root / 'out')
+            self.assertEqual(merged['status'], 'passed')
+            args = SimpleNamespace(authorize='success', smoke='success', benchmark=False,
+                                   results=root / 'out', run_url='https://run')
+            state, _, comment = report.render_models(args, plan, merged)
+            self.assertEqual(state, 'success')
+            self.assertIn('| not timed |', comment)
+            # Correctness still gates it.
+            merged['models'][0]['correctness'] = 'error'
+            self.assertEqual(report.render_models(args, plan, merged)[0], 'error')
+
 
 class GpuTestsTest(unittest.TestCase):
     """A model's CTest labels run from the checked bundle when its private paths change."""
@@ -529,10 +626,10 @@ class GpuTestsTest(unittest.TestCase):
         self.assertEqual(set(deepseek['ctest']['environment']),
                          {'GUFO_DEEPSEEK_V4_FLASH_MODEL', 'GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL'})
         # A shared change selects DeepSeek's suites, not its GPU tests, outside release runs.
-        shared = self.plan('src/cli/serve/text_model_runner.cpp')
+        shared = self.plan('src/serving/text/text_model_runner.cpp')
         self.assertTrue(any(model['id'] == 'deepseek4' for model in shared['models']))
         self.assertFalse(any(model.get('ctest') for model in shared['models']))
-        release = self.plan('src/cli/serve/text_model_runner.cpp', tier='full')
+        release = self.plan('src/serving/text/text_model_runner.cpp', tier='full')
         self.assertTrue(any(model.get('ctest') for model in release['models'] if model['id'] == 'deepseek4'))
 
     def test_a_runner_change_runs_the_gpu_tests_and_every_model(self):
@@ -638,6 +735,35 @@ class TimingTest(unittest.TestCase):
                          ['base', 'head', 'head', 'base', 'base', 'head', 'head', 'base'])
         self.assertEqual([arm['repeat'] for arm in arms], [0, 0, 1, 1, 2, 2, 3, 3])
 
+    def confirm(self, verdicts, patterns=None, checked=True):
+        """Run repeat_paired with one phase whose verdict follows the repeats run."""
+        arms = []
+        def evaluate():
+            return [{'key': 'long.prompt_ms', 'verdict': verdicts(len(arms) // 2), 'checked': checked}]
+        with patch('builtins.print'):
+            repeats, rounds = phases.repeat_paired(lambda repeat, side: arms.append((repeat, side)),
+                                                   2, phases.MAX_REPEATS, evaluate, patterns)
+        return repeats, rounds, arms
+
+    def test_suspected_slowdown_confirms_with_balanced_pairs(self):
+        # One stalled PR arm per pair must not fail a no-op change (#1385, #1389).
+        repeats, rounds, arms = self.confirm(lambda done: 'slower' if done < 4 else 'noisy')
+        self.assertEqual(repeats, 4)
+        self.assertEqual(rounds, [{'after_repeats': 2, 'phases': ['long.prompt_ms']}])
+        self.assertEqual([side for _, side in arms], ['base', 'head', 'head', 'base'] * 2)
+
+    def test_persistent_slowdown_runs_every_confirmation_pair(self):
+        repeats, rounds, arms = self.confirm(lambda done: 'slower')
+        self.assertEqual(repeats, phases.MAX_REPEATS)
+        self.assertEqual(len(arms), 2 * phases.MAX_REPEATS)
+        self.assertEqual([round_['after_repeats'] for round_ in rounds], [2, 4])
+
+    def test_ungated_or_unchecked_slowdown_needs_no_confirmation(self):
+        self.assertEqual(self.confirm(lambda done: 'slower', patterns=['*.predicted_ms'])[:2], (2, []))
+        self.assertEqual(self.confirm(lambda done: 'slower', patterns=[])[:2], (2, []))
+        self.assertEqual(self.confirm(lambda done: 'slower', checked=False)[:2], (2, []))
+        self.assertEqual(self.confirm(lambda done: 'faster')[:2], (2, []))
+
     def arms(self):
         return [{'revision': side, 'startup': {'init': 1, 'weights': 100,
                  'vision': None, 'structured': None, 'listen': 1},
@@ -694,6 +820,43 @@ class TimingTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 service_phases.number(value, 'duration_ms')
 
+    def test_websocket_events_are_timed_from_their_send(self):
+        # ASR and TTS WebSocket rows (#1507): cumulative milestones, not every event.
+        delta = service_phases.ASR_DELTA
+        events = [{'time': 9.0, 'sent': 'input_audio_buffer.commit'},
+                  {'time': 10.0, 'type': 'input_audio_buffer.committed', 'event': {}},
+                  {'time': 10.25, 'type': delta, 'event': {}}, {'time': 10.5, 'type': delta, 'event': {}},
+                  {'time': 11.0, 'type': service_phases.ASR_COMPLETED, 'event': {}}]
+        self.assertEqual(service_phases.websocket_metrics(events, 10.0),
+                         {'first_delta_ms': 250, 'completed_ms': 1000})
+        events = [{'time': 1.0, 'sent': 'input.text'},
+                  {'time': 1.5, 'type': 'audio.start', 'event': {'sentence_index': 0}},
+                  {'time': 2.0, 'type': 'audio', 'bytes': 2}, {'time': 2.5, 'type': 'audio', 'bytes': 2},
+                  {'time': 3.0, 'type': 'audio.done', 'event': {'sentence_index': 0}},
+                  {'time': 3.5, 'type': 'audio.start', 'event': {'sentence_index': 1}},
+                  {'time': 4.0, 'type': 'audio', 'bytes': 2},
+                  {'time': 4.5, 'type': 'audio.done', 'event': {'sentence_index': 1}},
+                  {'time': 5.0, 'type': 'session.done', 'event': {'total_sentences': 2}}]
+        self.assertEqual(service_phases.websocket_metrics(events, 1.0), {
+            'first_audio_0_ms': 1000, 'first_audio_1_ms': 3000, 'session_done_ms': 4000})
+
+    def test_websocket_row_with_different_work_is_inconclusive(self):
+        arms = self.arms()
+        for arm, deltas in zip(arms, (2, 2, 2, 3)):
+            arm['requests']['websocket'] = {'work': {'deltas': deltas},
+                                            'metrics': {'first_delta_ms': 10.0, 'completed_ms': 100.0}}
+        phases, diverged = service_phases.summarize(arms)
+        self.assertIn('websocket', diverged)
+        rows = {p['key']: p for p in phases if p['group'] == 'websocket'}
+        self.assertEqual(set(rows), {'websocket.first_delta_ms', 'websocket.completed_ms'})
+        self.assertEqual({p['verdict'] for p in rows.values()}, {'noisy'})
+        # A metric only the first head arm has gets no base to compare.
+        arms[1]['requests']['websocket']['metrics']['first_audio_2_ms'] = 30.0
+        arms[1]['requests']['websocket']['work']['deltas'] = 3
+        phases, _ = service_phases.summarize(arms)
+        extra = next(p for p in phases if p['key'] == 'websocket.first_audio_2_ms')
+        self.assertEqual((extra['base'], extra['head'], extra['verdict']), ([None, None], [30.0, None], 'noisy'))
+
     def test_npu_fallback_fails_the_timing_arm(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / 'server.log'
@@ -715,7 +878,7 @@ class TimingTest(unittest.TestCase):
                              ('missing', False, reason))
         short = next(phase for phase in found if phase['key'] == 'short.server_ms')
         self.assertEqual(short['head'], [120, 120])
-        plan = devlab_plan.select(['src/core/npu/host_ops.cpp'], devlab_models.registry())
+        plan = devlab_plan.select(['src/platform/npu/host_ops.cpp'], devlab_models.registry())
         plan.update(base='a'*40, head='b'*40, models=[m for m in plan['models'] if m['id'] == 'qwen3-asr-npu'],
                     groups=[g for g in plan['groups'] if g['profile'].startswith('qwen3-asr-npu')])
         row = {**plan['groups'][0], 'status': 'passed'}
@@ -736,7 +899,7 @@ class TimingTest(unittest.TestCase):
             self.assertIn('— → 120 ms', comment)
 
     def test_report_does_not_pass_missing_models_or_speed(self):
-        plan = devlab_plan.select(['src/cli/serve/audio_asr_api.cpp'], without_npu(devlab_models.registry()))
+        plan = devlab_plan.select(['src/serving/api/audio_asr_api.cpp'], without_npu(devlab_models.registry()))
         plan.update(base='a'*40, head='b'*40)
         row = {**plan['groups'][0], 'status': 'passed'}
         summary = {'groups': [row], 'models': [{'id': 'qwen3-asr', 'correctness': 'passed', 'timing': 'passed'}]}

@@ -60,10 +60,19 @@ for: the same compiler, ROCm, flags and API. After you upgrade Gufo,
 `gufo extension list` shows `needs update`, and Gufo skips the module until
 `gufo extension update` rebuilds it from its pinned source. `update` also moves
 registry extensions to their newest reviewed release that your Gufo supports.
+When the registry withdraws an installed release, `list` and `update` warn
+and `list` marks it `no longer listed in the registry`; it stays installed
+until you remove it.
 
 **Conflicts.** `install` refuses an extension whose name, provider, files or
 model ID clash with one Gufo already has. `--replace-builtin` replaces the
 built-in extension of the same name, for example to test a newer version.
+
+**Dependencies.** A module can build on an extension compiled into your Gufo,
+for example an EXL3 extension on the built-in `qwen38_flash_next`. It uses
+that extension's code from Gufo, so `install` refuses it when your Gufo
+doesn't include the extension, and `update` is needed when Gufo's copy changes.
+On Windows, a module can't have dependencies yet: compile it in instead.
 
 ### What a module build needs
 
